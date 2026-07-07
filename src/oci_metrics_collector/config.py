@@ -10,6 +10,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List
+from urllib.parse import unquote
 
 import yaml
 
@@ -83,6 +84,19 @@ class LogAnalyticsConfig:
 
 
 @dataclass
+class OtlpConfig:
+    """Vendor-neutral OTLP/HTTP metrics destination settings."""
+    enabled: bool = False
+    endpoint: str = "http://localhost:4318/v1/metrics"
+    headers: Dict[str, str] = field(default_factory=dict)
+    timeout_seconds: int = 30
+    batch_size: int = 1000
+    max_payload_bytes: int = 4_000_000
+    compression: str = "gzip"
+    allow_insecure: bool = False
+
+
+@dataclass
 class OrchestrationConfig:
     """Orchestration and runtime settings."""
     interval_seconds: int = 300
@@ -99,6 +113,25 @@ class CollectorConfig:
     adb: AdbConfig = field(default_factory=AdbConfig)
     log_analytics: LogAnalyticsConfig = field(default_factory=LogAnalyticsConfig)
     orchestration: OrchestrationConfig = field(default_factory=OrchestrationConfig)
+    otlp: OtlpConfig = field(default_factory=OtlpConfig)
+
+
+def _parse_otlp_headers(value: str) -> Dict[str, str]:
+    """Parse the standard comma-separated OTLP header environment format."""
+    headers: Dict[str, str] = {}
+    for item in value.split(","):
+        key, separator, header_value = item.partition("=")
+        if not separator or not key.strip():
+            raise ValueError(
+                "OTLP headers must be comma-separated key=value pairs"
+            )
+        headers[unquote(key.strip())] = unquote(header_value.strip())
+    return headers
+
+
+def _metrics_endpoint(base_endpoint: str) -> str:
+    """Append the standard signal path to an OTLP base endpoint."""
+    return f"{base_endpoint.rstrip('/')}/v1/metrics"
 
 
 def _apply_env_overrides(config: CollectorConfig) -> None:
@@ -111,6 +144,12 @@ def _apply_env_overrides(config: CollectorConfig) -> None:
         OCI_METRICS_ADB_WALLET_PASSWORD  → adb.wallet_password
         OCI_METRICS_LA_NAMESPACE         → log_analytics.namespace
         OCI_METRICS_LA_LOG_GROUP_ID      → log_analytics.log_group_id
+        OCI_METRICS_OTLP_ENDPOINT          → otlp.endpoint
+        OCI_METRICS_OTLP_HEADERS           → otlp.headers
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT → otlp.endpoint
+        OTEL_EXPORTER_OTLP_METRICS_HEADERS  → otlp.headers
+        OTEL_EXPORTER_OTLP_ENDPOINT         → otlp.endpoint + /v1/metrics
+        OTEL_EXPORTER_OTLP_HEADERS          → otlp.headers
     """
     env_map = {
         "OCI_METRICS_ADB_USER": ("adb", "user"),
@@ -124,6 +163,32 @@ def _apply_env_overrides(config: CollectorConfig) -> None:
         if value:
             setattr(getattr(config, section), key, value)
             logger.debug("Config override from env var: %s", env_var)
+
+    endpoint_env_vars = (
+        ("OCI_METRICS_OTLP_ENDPOINT", False),
+        ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", False),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", True),
+    )
+    for env_var, append_signal_path in endpoint_env_vars:
+        value = os.environ.get(env_var)
+        if value:
+            config.otlp.endpoint = (
+                _metrics_endpoint(value) if append_signal_path else value
+            )
+            logger.debug("Config override from env var: %s", env_var)
+            break
+
+    header_env_vars = (
+        "OCI_METRICS_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+    )
+    for env_var in header_env_vars:
+        value = os.environ.get(env_var)
+        if value:
+            config.otlp.headers = _parse_otlp_headers(value)
+            logger.debug("Config override from env var: %s", env_var)
+            break
 
 
 def _dict_to_dataclass(data: dict, cls):
@@ -240,6 +305,7 @@ def load_config(config_path: str) -> CollectorConfig:
         orchestration=_dict_to_dataclass(
             raw.get("orchestration", {}), OrchestrationConfig
         ),
+        otlp=_dict_to_dataclass(raw.get("otlp", {}), OtlpConfig),
     )
 
     # Apply environment variable overrides

@@ -159,7 +159,7 @@ def main() -> None:
         prog="oci-metrics-collector",
         description=(
             "Collect OCI compute instance metrics and ship to "
-            "Autonomous Database and OCI Log Analytics."
+            "configured destinations."
         ),
     )
     parser.add_argument(

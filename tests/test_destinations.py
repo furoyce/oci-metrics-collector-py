@@ -1,10 +1,13 @@
 """
-Unit tests for destination writers (ADB and Log Analytics).
+Unit tests for destination writers (ADB, Log Analytics, and OTLP).
 """
 
+import gzip
 import json
+from io import BytesIO
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -13,10 +16,15 @@ from oci_metrics_collector.config import (
     CollectorConfig,
     LogAnalyticsConfig,
     OciAuthConfig,
+    OtlpConfig,
     TenancyConfig,
 )
 from oci_metrics_collector.destinations.adb import AdbWriter
 from oci_metrics_collector.destinations.log_analytics import LogAnalyticsWriter
+from oci_metrics_collector.destinations.otlp import (
+    OtlpExportError,
+    OtlpWriter,
+)
 from oci_metrics_collector.enricher import EnrichedMetricRecord
 
 
@@ -248,3 +256,205 @@ class TestAdbRecordConversion:
         # Should not raise
         assert record.cpu_allocated_ocpus is None
         assert record.memory_used_gbs is None
+
+
+class TestOtlpPayload:
+    """Test OTLP/JSON construction and HTTP transport."""
+
+    @pytest.fixture
+    def config(self):
+        return CollectorConfig(
+            otlp=OtlpConfig(
+                enabled=True,
+                endpoint="https://collector.example.com/v1/metrics",
+                headers={"Authorization": "Bearer secret"},
+                batch_size=100,
+                max_payload_bytes=4_000_000,
+                compression="none",
+            )
+        )
+
+    def test_record_to_metric_points(self, config):
+        """Record fields become OTLP gauges with OCI resource attributes."""
+        writer = OtlpWriter(config)
+
+        points = writer._record_to_points(_make_record())
+
+        assert len(points) == 6
+        assert points[0].time_unix_nano == 1776074400000000000
+        resource_attributes = dict(points[0].resource_attributes)
+        assert resource_attributes["cloud.provider"] == "oci"
+        assert resource_attributes["host.id"] == "ocid1.instance.oc1..inst1"
+        metric_names = {point.name for point in points}
+        assert "oci.compute.cpu.utilization" in metric_names
+        assert "oci.compute.memory.utilization" in metric_names
+        cpu_point = next(
+            point
+            for point in points
+            if point.name == "oci.compute.cpu.utilization"
+        )
+        assert cpu_point.unit == "%"
+        assert cpu_point.value == 45.2
+        assert dict(cpu_point.attributes)["oci.metric.statistic"] == "mean"
+
+    def test_build_request_is_otlp_json(self, config):
+        """The request follows the OTLP protobuf JSON field mapping."""
+        writer = OtlpWriter(config)
+        points = writer._record_to_points(_make_record())
+
+        request = writer._build_request(points)
+
+        assert len(request["resourceMetrics"]) == 1
+        scope_metrics = request["resourceMetrics"][0]["scopeMetrics"][0]
+        assert scope_metrics["scope"]["name"] == "oci-metrics-collector"
+        metric_names = {metric["name"] for metric in scope_metrics["metrics"]}
+        assert "oci.compute.cpu.utilization" in metric_names
+        cpu_metric = next(
+            metric
+            for metric in scope_metrics["metrics"]
+            if metric["name"] == "oci.compute.cpu.utilization"
+        )
+        data_point = cpu_metric["gauge"]["dataPoints"][0]
+        assert data_point["asDouble"] == 45.2
+        assert data_point["timeUnixNano"] == "1776074400000000000"
+
+    def test_write_batches_by_metric_count(self, config):
+        """Large writes are split into configured OTLP point batches."""
+        # _make_record() contains six non-null metric values.
+        config.otlp.batch_size = 6
+        writer = OtlpWriter(config)
+
+        with patch.object(writer, "_post") as mock_post:
+            count = writer.write([_make_record(), _make_record(instance_id="inst2")])
+
+        assert count == 2
+        assert mock_post.call_count == 2
+        for call in mock_post.call_args_list:
+            parsed = json.loads(call.args[0])
+            assert len(parsed["resourceMetrics"]) == 1
+
+    @patch("oci_metrics_collector.destinations.otlp.urlopen")
+    def test_post_uses_otlp_headers_and_accepts_success(
+        self,
+        mock_urlopen,
+        config,
+    ):
+        """Successful POSTs use OTLP JSON and configured auth headers."""
+        response = MagicMock()
+        response.status = 200
+        response.read.return_value = b""
+        response.__enter__.return_value = response
+        mock_urlopen.return_value = response
+
+        writer = OtlpWriter(config)
+        assert writer.write([_make_record()]) == 1
+
+        request = mock_urlopen.call_args.args[0]
+        assert request.full_url == "https://collector.example.com/v1/metrics"
+        assert request.get_method() == "POST"
+        assert request.headers["Authorization"] == "Bearer secret"
+        assert request.headers["Content-type"] == "application/json"
+        parsed = json.loads(request.data)
+        assert parsed["resourceMetrics"]
+
+    @patch("oci_metrics_collector.destinations.otlp.urlopen")
+    def test_gzip_compression_sets_transport_header(
+        self,
+        mock_urlopen,
+        config,
+    ):
+        """Gzip transport remains valid OTLP JSON after decompression."""
+        config.otlp.compression = "gzip"
+        response = MagicMock()
+        response.status = 200
+        response.read.return_value = b""
+        response.__enter__.return_value = response
+        mock_urlopen.return_value = response
+
+        writer = OtlpWriter(config)
+        writer.write([_make_record()])
+
+        request = mock_urlopen.call_args.args[0]
+        assert request.headers["Content-encoding"] == "gzip"
+        parsed = json.loads(gzip.decompress(request.data))
+        assert parsed["resourceMetrics"]
+
+    @patch("oci_metrics_collector.destinations.otlp.urlopen")
+    def test_http_error_surfaces_to_orchestrator_retry(
+        self,
+        mock_urlopen,
+        config,
+    ):
+        """Endpoint failures surface to the orchestrator retry policy."""
+        error = HTTPError(
+            "https://collector.example.com/v1/metrics",
+            429,
+            "rate limited",
+            {},
+            BytesIO(b"rate limited"),
+        )
+        mock_urlopen.side_effect = error
+
+        writer = OtlpWriter(config)
+
+        with pytest.raises(OtlpExportError, match="status=429") as exc_info:
+            writer.write([_make_record()])
+        assert exc_info.value.retryable is True
+
+    @patch("oci_metrics_collector.destinations.otlp.urlopen")
+    def test_partial_success_is_reported_as_failure(
+        self,
+        mock_urlopen,
+        config,
+    ):
+        """Rejected OTLP points are not counted as a successful export."""
+        response = MagicMock()
+        response.status = 200
+        response.read.return_value = json.dumps(
+            {
+                "partialSuccess": {
+                    "rejectedDataPoints": "2",
+                    "errorMessage": "invalid attributes",
+                }
+            }
+        ).encode("utf-8")
+        response.__enter__.return_value = response
+        mock_urlopen.return_value = response
+
+        writer = OtlpWriter(config)
+
+        with pytest.raises(OtlpExportError, match="partially rejected 2") as exc_info:
+            writer.write([_make_record()])
+        assert exc_info.value.retryable is False
+
+    def test_endpoint_and_header_security_validation(self):
+        """Secrets require safe headers and explicit insecure HTTP opt-in."""
+        with pytest.raises(ValueError, match="allow_insecure"):
+            OtlpWriter(
+                CollectorConfig(
+                    otlp=OtlpConfig(
+                        enabled=True,
+                        endpoint="http://collector.example.com/v1/metrics",
+                    )
+                )
+            )
+
+        with pytest.raises(ValueError, match="Invalid OTLP header value"):
+            OtlpWriter(
+                CollectorConfig(
+                    otlp=OtlpConfig(
+                        enabled=True,
+                        headers={"Authorization": "secret\r\nInjected: true"},
+                    ),
+                )
+            )
+
+        with pytest.raises(ValueError, match="managed by the exporter"):
+            OtlpWriter(
+                CollectorConfig(
+                    otlp=OtlpConfig(
+                        enabled=True,
+                        headers={"Content-Type": "application/json"},
+                    ),
+                )
+            )

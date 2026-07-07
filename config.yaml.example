@@ -112,6 +112,37 @@ log_analytics:
   #   "ocid1.instance.oc1.iad.xxx": "ocid1.loganalyticsentity.oc1.iad.yyy"
 
 # ---------------------------------------------------------------------------
+# Vendor-neutral OTLP/HTTP Destination
+# ---------------------------------------------------------------------------
+otlp:
+  # Enable/disable OTLP output
+  enabled: false
+
+  # Full OTLP/HTTP metrics endpoint. A local OpenTelemetry Collector is the
+  # recommended default because it can route to multiple vendor backends.
+  endpoint: "http://localhost:4318/v1/metrics"
+
+  # Optional non-secret headers. Put authentication headers in
+  # OCI_METRICS_OTLP_HEADERS or OTEL_EXPORTER_OTLP_HEADERS instead.
+  headers: {}
+
+  # HTTPS request timeout in seconds
+  timeout_seconds: 30
+
+  # Maximum OTLP data points per POST request
+  batch_size: 1000
+
+  # Maximum uncompressed OTLP/JSON payload size before automatic splitting
+  max_payload_bytes: 4000000
+
+  # Supported values: "gzip" or "none"
+  compression: "gzip"
+
+  # HTTP is always allowed for localhost. Set true only for an explicitly
+  # trusted non-local HTTP collector; vendor endpoints should use HTTPS.
+  allow_insecure: false
+
+# ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
 orchestration:

@@ -15,6 +15,7 @@ from .collector import collect_metrics
 from .config import CollectorConfig
 from .destinations.adb import AdbWriter
 from .destinations.log_analytics import LogAnalyticsWriter
+from .destinations.otlp import OtlpExportError, OtlpWriter
 from .enricher import enrich_metrics
 
 logger = logging.getLogger(__name__)
@@ -25,13 +26,14 @@ class MetricsOrchestrator:
     Orchestrates the metrics collection pipeline:
     1. Collect raw metrics from OCI Monitoring
     2. Enrich with instance metadata + derived fields
-    3. Ship to enabled destinations (ADB, Log Analytics)
+    3. Ship to enabled destinations (ADB, Log Analytics, OTLP)
     """
 
     def __init__(self, config: CollectorConfig):
         self._config = config
         self._adb_writer: Optional[AdbWriter] = None
         self._la_writer: Optional[LogAnalyticsWriter] = None
+        self._otlp_writer: Optional[OtlpWriter] = None
         self._running = True
 
         # Initialize destination writers based on config
@@ -39,6 +41,8 @@ class MetricsOrchestrator:
             self._adb_writer = AdbWriter(config)
         if config.log_analytics.enabled:
             self._la_writer = LogAnalyticsWriter(config)
+        if config.otlp.enabled:
+            self._otlp_writer = OtlpWriter(config)
 
     def _setup_signal_handlers(self) -> None:
         """Register signal handlers for graceful shutdown."""
@@ -64,6 +68,7 @@ class MetricsOrchestrator:
             "records_enriched": 0,
             "adb_records_written": 0,
             "la_records_written": 0,
+            "otlp_records_written": 0,
             "errors": [],
         }
 
@@ -175,6 +180,48 @@ class MetricsOrchestrator:
                         time.sleep(wait)
 
         # ---------------------------------------------------------------
+        # Step 3c: Export through OTLP/HTTP
+        # ---------------------------------------------------------------
+        if self._otlp_writer:
+            logger.info("=" * 60)
+            logger.info("STEP 3c: Exporting through OTLP/HTTP")
+            logger.info("=" * 60)
+
+            retries = 0
+            while retries <= self._config.orchestration.max_retries:
+                try:
+                    count = self._otlp_writer.write(enriched)
+                    summary["otlp_records_written"] = count
+                    break
+                except OtlpExportError as e:
+                    if not e.retryable:
+                        msg = f"OTLP export failed: {e}"
+                        logger.error(msg)
+                        summary["errors"].append(msg)
+                        break
+                    retries += 1
+                    if retries > self._config.orchestration.max_retries:
+                        msg = f"OTLP export failed after {retries} retries: {e}"
+                        logger.error(msg)
+                        summary["errors"].append(msg)
+                    else:
+                        wait = 2**retries
+                        logger.warning(
+                            "OTLP export failed (attempt %d/%d): %s — "
+                            "retrying in %ds",
+                            retries,
+                            self._config.orchestration.max_retries,
+                            e,
+                            wait,
+                        )
+                        time.sleep(wait)
+                except Exception as e:
+                    msg = f"OTLP export failed: {e}"
+                    logger.error(msg)
+                    summary["errors"].append(msg)
+                    break
+
+        # ---------------------------------------------------------------
         # Summary
         # ---------------------------------------------------------------
         logger.info("=" * 60)
@@ -183,6 +230,10 @@ class MetricsOrchestrator:
         logger.info("  Records enriched:         %d", summary["records_enriched"])
         logger.info("  ADB records written:      %d", summary["adb_records_written"])
         logger.info("  LA records uploaded:       %d", summary["la_records_written"])
+        logger.info(
+            "  OTLP records exported:      %d",
+            summary["otlp_records_written"],
+        )
         if summary["errors"]:
             logger.warning("  Errors: %d", len(summary["errors"]))
             for err in summary["errors"]:
@@ -247,10 +298,17 @@ class MetricsOrchestrator:
         else:
             results["log_analytics"] = None  # Disabled
 
+        if self._otlp_writer:
+            results["otlp"] = self._otlp_writer.test_connection()
+        else:
+            results["otlp"] = None  # Disabled
+
         return results
 
     def close(self) -> None:
         """Clean up resources."""
         if self._adb_writer:
             self._adb_writer.close()
+        if self._otlp_writer:
+            self._otlp_writer.close()
         logger.info("Orchestrator resources cleaned up")

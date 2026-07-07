@@ -1,38 +1,172 @@
 # OCI Metrics Collector
 
-A Python library for collecting OCI compute instance metrics (CPU utilization, memory utilization, allocated resources) and shipping them to **Autonomous Database** (for ML/prediction modeling) and **OCI Log Analytics** (for operational visibility).
+<p align="center">
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9 or newer"></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/runtime-OCI%20Compute-2D7D9A?style=flat-square&logo=oracle&logoColor=white" alt="Runs on OCI Compute"></a>
+  <a href="#vendor-neutral-otlp-export"><img src="https://img.shields.io/badge/integration-OTLP%2FHTTP-5E5CE6?style=flat-square&logo=opentelemetry&logoColor=white" alt="Vendor-neutral OTLP HTTP integration"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT-2EA44F?style=flat-square" alt="MIT License"></a>
+</p>
 
-Designed as a workaround for environments where **OCI Stack Monitoring is unavailable**.
+A Python collector for OCI compute instance metrics. It reads from **OCI Monitoring**, enriches the samples with Compute metadata, and ships the result to **Autonomous Database**, **OCI Log Analytics**, or any **OTLP-compatible telemetry pipeline**.
+
+> [!IMPORTANT]
+> **Third-party export is vendor-neutral.** Enable the `otlp` destination and route through an OpenTelemetry Collector to New Relic, Datadog, Splunk, or another supported backend. No vendor-specific writer or credential name exists in the Python implementation.
+
+Designed for environments where **OCI Stack Monitoring is unavailable** and a customer needs to reuse OCI Monitoring service metrics in another observability platform.
+
+## At A Glance
+
+| Capability | Status |
+|---|---|
+| Read OCI `oci_computeagent` metrics with MQL | **Available** |
+| Enrich samples with instance and shape metadata | **Available** |
+| Write to Autonomous Database | **Available** |
+| Write to OCI Log Analytics | **Available** |
+| Emit OTLP/HTTP JSON gauge metrics | **Available** |
+| Route through an OpenTelemetry Collector | **Recommended** |
+| Expose a Prometheus scrape endpoint | **Not implemented** |
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    monitoring["OCI Monitoring\noci_computeagent"] --> collector["Collector\nMQL query + collection"]
+    collector --> enricher["Enricher\ninstance metadata + derived fields"]
+    enricher --> adb["Autonomous Database\ncurrent destination"]
+    enricher --> loganalytics["OCI Log Analytics\ncurrent destination"]
+    enricher --> otlp["OTLP/HTTP exporter\ncurrent generic destination"]
+    otlp --> otel["OpenTelemetry Collector\nrecommended gateway"]
+    otel --> newrelic["New Relic"]
+    otel --> datadog["Datadog"]
+    otel --> splunk["Splunk Observability"]
+    otel --> other["Other backend"]
 ```
-┌──────────────────────┐
-│   OCI Monitoring     │
-│  (oci_computeagent)  │
-│  - CpuUtilization    │
-│  - MemoryUtilization │
-└──────────┬───────────┘
-           │ summarize_metrics_data()
-           ▼
-┌──────────────────────┐     ┌──────────────────────┐
-│    Collector          │────▶│     Enricher          │
-│ (collector.py)        │     │  (enricher.py)        │
-│                       │     │  + Instance metadata  │
-│ Raw metric datapoints │     │  + Shape config       │
-│                       │     │  + Derived fields     │
-└───────────────────────┘     └──────────┬────────────┘
-                                         │
-                              ┌──────────┴────────────┐
-                              ▼                        ▼
-                 ┌──────────────────────┐ ┌──────────────────────┐
-                 │  Autonomous Database │ │  OCI Log Analytics   │
-                 │  (destinations/adb)  │ │  (destinations/la)   │
-                 │                      │ │                      │
-                 │  OCI_COMPUTE_METRICS │ │  upload_log_events   │
-                 │  table for ML/AI     │ │  for dashboards      │
-                 └──────────────────────┘ └──────────────────────┘
+
+The Python collector owns OCI access, enrichment, metric naming, timestamps, and OTLP emission. The OpenTelemetry Collector owns vendor authentication, processing, buffering, and fan-out.
+
+## Vendor-Neutral OTLP Export
+
+### Recommendation
+
+Run an OpenTelemetry Collector next to this process and configure `otlp.endpoint` as its HTTP metrics receiver. This repository remains responsible for querying OCI Monitoring and enriching the samples; the Collector handles one or more backend-specific exporters.
+
+The integration is push-based. An additional OTEL Collector does not scrape OCI Monitoring and this repository does not expose Prometheus `/metrics`. A Prometheus endpoint remains a possible future compatibility bridge, but OTLP preserves the original OCI sample timestamps without introducing a second scrape schedule.
+
+### Delivery Options
+
+| Option | Label | Best fit | Additional work |
+|---|---|---|---|
+| Collector -> OTLP -> OpenTelemetry Collector -> backend(s) | **Recommended** | Portable routing, batching, retries, filtering, and fan-out | Run a Collector with its OTLP HTTP receiver and the required vendor exporters |
+| Collector -> native vendor OTLP endpoint | **Conditional** | A single backend that accepts OTLP/HTTP JSON directly | Configure its HTTPS endpoint and authentication headers; verify that backend's encoding support |
+| Collector -> Prometheus `/metrics` -> OTEL Collector -> backend | **Future bridge** | Teams that require Prometheus scraping | Add an HTTP endpoint, scrape security, timestamp policy, and cardinality controls |
+| OCI Connector Hub -> Function, Object Storage, or Streaming -> backend | **OCI-native alternative** | An OCI-managed integration boundary | Build and operate the downstream OCI service or function; this does not reuse the enrichment pipeline |
+
+### Export Contract
+
+The export boundary should receive normalized metric samples after collection and enrichment:
+
+```text
+OTLP Gauge
+  name:             oci.compute.cpu.utilization
+  unit:             %
+  value:            42.5
+  timeUnixNano:     original OCI sample timestamp
+  resource:
+    service.name:   oci-metrics-collector
+    cloud.provider: oci
+    cloud.region:   us-ashburn-1
+    cloud.account.id: <tenancy OCID>
+    cloud.resource_id: <instance OCID>
+    host.id:        <instance OCID>
+    host.name:      <instance display name>
+    oci.compartment.id: <compartment OCID>
+    oci.compute.shape: VM.Standard.E5.Flex
+  attributes:
+    oci.metric.namespace: oci_computeagent
+    oci.metric.statistic: mean
 ```
+
+Use stable resource attributes for tenancy, region, compartment, and instance identity. Keep optional display attributes allowlisted, because instance-level dimensions can create high cardinality in third-party platforms.
+
+### Implementation Status
+
+- [x] Vendor-neutral OTLP/HTTP JSON gauge export.
+- [x] Standard OTLP endpoint and header environment overrides.
+- [x] Gzip compression plus point-count and payload-size batching.
+- [x] OTLP partial-success handling and protocol-aware retry classification.
+- [x] OCI resource attributes, source timestamps, metric units, and statistic labels.
+- [x] Unit and pipeline tests for payloads, authentication headers, batching, security, and orchestration.
+- [ ] Durable local queue and duplicate suppression across process restarts.
+- [ ] Optional Prometheus exposition endpoint.
+
+> [!CAUTION]
+> OTLP delivery is at least once. A connection failure after a backend accepts a request can cause a retry and duplicate points. Use an OpenTelemetry Collector with a persistent queue when delivery durability matters, and monitor backend cardinality before enabling high-volume tenancy scopes.
+
+### OTLP Configuration
+
+The default endpoint is a local OpenTelemetry Collector receiver:
+
+```yaml
+otlp:
+  enabled: true
+  endpoint: "http://localhost:4318/v1/metrics"
+  headers: {}
+  timeout_seconds: 30
+  batch_size: 1000
+  max_payload_bytes: 4000000
+  compression: "gzip"
+  allow_insecure: false
+```
+
+For an OTLP-only deployment, also set `adb.enabled: false` and `log_analytics.enabled: false`.
+
+Authentication headers use the standard comma-separated OTLP format. Percent-encode spaces, commas, and other reserved characters:
+
+```bash
+export OCI_METRICS_OTLP_HEADERS="Authorization=Bearer%20token"
+```
+
+The collector also recognizes `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_EXPORTER_OTLP_HEADERS`. A signal-agnostic `OTEL_EXPORTER_OTLP_ENDPOINT` automatically receives the `/v1/metrics` path.
+
+### Backend Routing Examples
+
+Use an OpenTelemetry Collector Contrib distribution when the pipeline needs the Datadog exporter:
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: "127.0.0.1:4318"
+
+processors:
+  batch: {}
+
+exporters:
+  otlphttp/new_relic:
+    endpoint: "https://otlp.nr-data.net"
+    headers:
+      api-key: "${env:NEW_RELIC_LICENSE_KEY}"
+
+  datadog/exporter:
+    api:
+      key: "${env:DD_API_KEY}"
+      site: "${env:DD_SITE}"
+
+  otlphttp/splunk:
+    metrics_endpoint: "https://ingest.${env:SPLUNK_REALM}.observability.splunkcloud.com/v2/datapoint/otlp"
+    headers:
+      X-SF-Token: "${env:SPLUNK_ACCESS_TOKEN}"
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/new_relic, datadog/exporter, otlphttp/splunk]
+```
+
+Keep vendor tokens in the OpenTelemetry Collector environment or secret store. The Python collector needs no vendor-specific credentials when it sends to a local gateway.
 
 ## Metrics Collected
 
@@ -139,6 +273,7 @@ vi config.yaml
 ```bash
 export OCI_METRICS_ADB_PASSWORD="your_db_password"
 export OCI_METRICS_ADB_WALLET_PASSWORD="your_wallet_password"
+export OCI_METRICS_OTLP_HEADERS="Authorization=Bearer%20your_token"
 ```
 
 ### Source Tenancies
@@ -190,7 +325,7 @@ oci-metrics-collector collect --config config.yaml --continuous --interval 60
 ### Test Connectivity
 
 ```bash
-# Verify ADB and Log Analytics connectivity
+# Verify all configured destination connectivity
 oci-metrics-collector test-connection --config config.yaml
 ```
 
@@ -433,6 +568,16 @@ pytest tests/ -v
 # Run with coverage
 pytest tests/ --cov=oci_metrics_collector --cov-report=term-missing
 ```
+
+## References
+
+- [OCI `summarize-metrics-data` command](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/monitoring/metric-data/summarize-metrics-data.html)
+- [OpenTelemetry OTLP specification](https://opentelemetry.io/docs/specs/otlp/)
+- [OpenTelemetry Collector OTLP receiver](https://github.com/open-telemetry/opentelemetry-collector/tree/main/receiver/otlpreceiver)
+- [New Relic OTLP endpoint and metric guidance](https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/)
+- [Datadog OpenTelemetry integration](https://docs.datadoghq.com/integrations/otel/)
+- [Splunk OTLP/HTTP exporter guidance](https://help.splunk.com/en/splunk-observability-cloud/manage-data/splunk-distribution-of-the-opentelemetry-collector/get-started-with-the-splunk-distribution-of-the-opentelemetry-collector/collector-components/exporters/otlphttp-exporter)
+- [GitHub Mermaid diagrams in Markdown](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/creating-diagrams)
 
 ## License
 
